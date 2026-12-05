@@ -20,6 +20,7 @@ use crate::formats::openai_responses::{
 };
 use crate::http_status::{extract_request_id, read_json_response};
 use crate::images::ImageFormat;
+use crate::llamacpp_props::{self, LlamaCppThinkingControl};
 use crate::openai_compatible::{
     annotate_request_id, handle_response_openai_compat, handle_status, stream_openai_compat,
     stream_responses_compat,
@@ -61,6 +62,28 @@ impl CachedContextLimit {
         }
     }
 }
+const PROPS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROPS_FAILURE_TTL: Duration = Duration::from_secs(60);
+
+/// Cached outcome of probing llama-server's `/props` for one model.
+#[derive(Debug, Clone)]
+enum CachedThinkingControl {
+    /// The probe completed. `None` means the server has no `/props` endpoint.
+    Success(Option<LlamaCppThinkingControl>),
+    /// The probe failed transiently; retried once the TTL has elapsed.
+    Failure(Instant),
+}
+
+impl CachedThinkingControl {
+    fn value(&self) -> Option<Option<LlamaCppThinkingControl>> {
+        match self {
+            Self::Success(control) => Some(control.clone()),
+            Self::Failure(failed_at) if failed_at.elapsed() < PROPS_FAILURE_TTL => Some(None),
+            Self::Failure(_) => None,
+        }
+    }
+}
+
 pub const OPEN_AI_DEFAULT_MODEL: &str = "gpt-6.1-sol";
 
 pub const OPEN_AI_DOC_URL: &str = "https://platform.openai.com/docs/models";
@@ -144,6 +167,8 @@ pub struct OpenAiProvider {
     session_id_provider: Option<OpenAiSessionIdProvider>,
     #[serde(skip)]
     n_ctx_cache: Arc<Mutex<HashMap<String, CachedContextLimit>>>,
+    #[serde(skip)]
+    thinking_control_cache: Arc<Mutex<HashMap<String, CachedThinkingControl>>>,
 }
 
 impl std::fmt::Debug for OpenAiProvider {
@@ -289,6 +314,7 @@ impl OpenAiProviderBuilder {
             session_id_provider: self.session_id_provider,
             native_openai: self.native_openai,
             n_ctx_cache: Arc::new(Mutex::new(HashMap::new())),
+            thinking_control_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -468,6 +494,7 @@ impl OpenAiProvider {
             session_id_provider: None,
             native_openai: false,
             n_ctx_cache: Arc::new(Mutex::new(HashMap::new())),
+            thinking_control_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -725,6 +752,70 @@ impl OpenAiProvider {
             }
         })?;
         Ok(parse_n_ctx_from_models(&json, model_name))
+    }
+
+    /// Fetch llama-server's `/props` and classify the thinking control the
+    /// loaded model's chat template exposes. `Ok(None)` means the server has
+    /// no `/props` endpoint (anything that is not llama.cpp).
+    async fn fetch_llamacpp_thinking_control(
+        &self,
+    ) -> Result<Option<LlamaCppThinkingControl>, ProviderError> {
+        let props_path = llamacpp_props::props_path(&self.base_path);
+        let response = self.api_client.request(&props_path).response_get().await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let json = handle_response_openai_compat(response).await.map_err(|error| {
+            if matches!(&error, ProviderError::RequestFailed(message) if message.contains("not valid JSON")) {
+                ProviderError::EndpointNotFound(error.to_string())
+            } else {
+                error
+            }
+        })?;
+        Ok(Some(llamacpp_props::classify_props(&json)))
+    }
+
+    /// The thinking control `model_name` exposes on a llama.cpp server, probed
+    /// once and cached (failures are retried after [`PROPS_FAILURE_TTL`]).
+    /// `None` when the server is not llama.cpp or the probe failed; callers
+    /// then keep their existing behaviour.
+    pub async fn llamacpp_thinking_control(
+        &self,
+        model_name: &str,
+    ) -> Option<LlamaCppThinkingControl> {
+        if let Some(cached) = self
+            .thinking_control_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(model_name).cloned())
+            .and_then(|entry| entry.value())
+        {
+            return cached;
+        }
+
+        let probed =
+            match tokio::time::timeout(PROPS_PROBE_TIMEOUT, self.fetch_llamacpp_thinking_control())
+                .await
+            {
+                Ok(Ok(control)) => Ok(control),
+                Ok(Err(error)) if error.is_endpoint_not_found() => Ok(None),
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err(ProviderError::RequestFailed(
+                    "llama.cpp /props probe timed out".into(),
+                )),
+            };
+
+        let (control, entry) = match probed {
+            Ok(control) => (control.clone(), CachedThinkingControl::Success(control)),
+            Err(error) => {
+                tracing::debug!(%error, "llama.cpp /props probe failed");
+                (None, CachedThinkingControl::Failure(Instant::now()))
+            }
+        };
+        if let Ok(mut cache) = self.thinking_control_cache.lock() {
+            cache.insert(model_name.to_string(), entry);
+        }
+        control
     }
 }
 
@@ -1164,6 +1255,7 @@ mod tests {
             session_id_provider: None,
             native_openai: false,
             n_ctx_cache: Arc::new(Mutex::new(HashMap::new())),
+            thinking_control_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1717,6 +1809,7 @@ mod tests {
             session_id_provider: None,
             native_openai: false,
             n_ctx_cache: Arc::new(Mutex::new(HashMap::new())),
+            thinking_control_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1806,6 +1899,129 @@ mod tests {
             provider.get_context_limit("unknown-model", None).await,
             crate::model::DEFAULT_CONTEXT_LIMIT
         );
+    }
+
+    #[tokio::test]
+    async fn llamacpp_thinking_control_detects_a_toggle_and_caches_it() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "chat_template": "{%- if enable_thinking is defined and enable_thinking -%}<|think|>{%- endif -%}",
+                "chat_template_caps": { "supports_reasoning_effort": false }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider =
+            make_provider_with_custom_models(&server.uri(), "v1/chat/completions", vec![]);
+
+        for _ in 0..2 {
+            assert_eq!(
+                provider.llamacpp_thinking_control("gemma").await,
+                Some(LlamaCppThinkingControl::Toggle)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn llamacpp_thinking_control_reports_effort_levels() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "chat_template_caps": {
+                    "supports_reasoning_effort": true,
+                    "reasoning_effort_levels": ["low", "medium", "high"]
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider =
+            make_provider_with_custom_models(&server.uri(), "v1/chat/completions", vec![]);
+
+        assert_eq!(
+            provider.llamacpp_thinking_control("gpt-oss").await,
+            Some(LlamaCppThinkingControl::EffortLevels(vec![
+                ThinkingEffort::Low,
+                ThinkingEffort::Medium,
+                ThinkingEffort::High,
+            ]))
+        );
+    }
+
+    #[tokio::test]
+    async fn llamacpp_thinking_control_keeps_a_reverse_proxy_prefix() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/llama/props"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "chat_template": "{{ enable_thinking }}"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider =
+            make_provider_with_custom_models(&server.uri(), "llama/v1/chat/completions", vec![]);
+
+        assert_eq!(
+            provider.llamacpp_thinking_control("m").await,
+            Some(LlamaCppThinkingControl::Toggle)
+        );
+    }
+
+    #[tokio::test]
+    async fn llamacpp_thinking_control_caches_a_missing_props_endpoint() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider =
+            make_provider_with_custom_models(&server.uri(), "v1/chat/completions", vec![]);
+
+        for _ in 0..2 {
+            assert_eq!(provider.llamacpp_thinking_control("m").await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn llamacpp_thinking_control_caches_a_failed_probe() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider =
+            make_provider_with_custom_models(&server.uri(), "v1/chat/completions", vec![]);
+
+        for _ in 0..2 {
+            assert_eq!(provider.llamacpp_thinking_control("m").await, None);
+        }
     }
 
     #[tokio::test]
